@@ -76,8 +76,18 @@ class KVStore:
         # raise NotImplementedError("TODO: Implement this method")
 
         #for task 1 , ignoring ttl and just implementing normally
-        self._store[key] = (value, 0)
-        return True
+        # self._store[key] = (value, 0)
+        # return True
+
+
+        #TASK 4
+        # ttl = 0 means no expiration
+        if ttl > 0:
+            expires_at = time.time() + ttl
+        else:
+            expires_at = 0
+        #in this task, store with the given expiry time 
+        self._store[key] = (value, expires_at)
         # === TODO END ===
 
     def get(self, key: str) -> Optional[str]:
@@ -104,7 +114,13 @@ class KVStore:
         if key not in self._store:
             return None
         
-        value , _ = self._store[key]
+        value,expires_at = self._store[key]
+        #if it has the expiry time , and it has expired then just delete the data
+        if expires_at != 0 and expires_at < time.time():
+            del self._store[key]
+            return None
+
+        #else return the value as asked 
         return value
         # === TODO END ===
 
@@ -127,10 +143,18 @@ class KVStore:
         # === TODO START: Implement delete with expiration check ===
         # raise NotImplementedError("TODO: Implement this method")
 
-
+        #TASK 4:
+        #though can just delete it , lets just follow the right way
         if key not in self._store:
             return False
-        
+        _, expires_at = self._store[key]
+
+        # if expired, delete and return False
+        if expires_at != 0 and expires_at < time.time():
+            del self._store[key]
+            return False
+
+        # normally delete
         del self._store[key]
         return True
         # === TODO END ===
@@ -153,7 +177,19 @@ class KVStore:
         """
         # === TODO START: Implement exists with expiration check ===
         # raise NotImplementedError("TODO: Implement this method")
-        return key in self._store
+        # return key in self._store
+
+        #TASK 4:
+        if key not in self._store:
+            return False
+        _,expires_at = self._store[key]
+
+        # if expired, just delete and return False
+        if expires_at != 0 and expires_at < time.time():
+            del self._store[key]
+            return False
+        #else return true as it exists and not expired
+        return True
     
         # === TODO END ===
 
@@ -190,7 +226,23 @@ class KVStore:
         """
         # === TODO START: Implement cleanup_expired (Bonus) ===
         # raise NotImplementedError("TODO: Implement this method")
-        return 0
+        # return 0
+
+        #TASK 4 :
+        now = time.time()
+        removed = 0
+        #list of keys
+        keys = list(self._store.keys())
+
+        #simple logic : delete all the keys with expired values 
+        for key in keys:
+            _, expires_at = self._store[key]
+            if expires_at != 0 and expires_at < now:
+                del self._store[key]
+                removed += 1
+
+        return removed
+    
         # === TODO END ===
 
     def get_stats(self) -> Dict[str, Any]:
