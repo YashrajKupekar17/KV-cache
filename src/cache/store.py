@@ -81,13 +81,38 @@ class KVStore:
 
 
         #TASK 4
-        # ttl = 0 means no expiration
+        # # ttl = 0 means no expiration
+        # if ttl > 0:
+        #     expires_at = time.time() + ttl
+        # else:
+        #     expires_at = 0
+        # #in this task, store with the given expiry time 
+        # self._store[key] = (value, expires_at)
+
+
+        # calculate expiration time
         if ttl > 0:
             expires_at = time.time() + ttl
         else:
             expires_at = 0
-        #in this task, store with the given expiry time 
+
+        if key in self._store:
+            self._store[key] = (value, expires_at)
+            self._store.move_to_end(key)   # mark as recently used by moving into end
+            return True
+
+        # cleanup expired keys before eviction
+        self.cleanup_expired()
+
+        if len(self._store) >= self.max_size:
+            # remove first key (LRU)
+            self._store.popitem(last=False)
+
+        # insert new key as most recently used
         self._store[key] = (value, expires_at)
+
+        return True
+
         # === TODO END ===
 
     def get(self, key: str) -> Optional[str]:
@@ -119,6 +144,9 @@ class KVStore:
         if expires_at != 0 and expires_at < time.time():
             del self._store[key]
             return None
+        
+        #TASK 5 : LRU
+        self._store.move_to_end(key)
 
         #else return the value as asked 
         return value
