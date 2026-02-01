@@ -1,0 +1,26 @@
+version: "3.8"
+
+services:
+  node1:
+    build: .
+    command: python -m src.server
+    environment:
+      - NODE_ID=0
+    ports:
+      - "7171:7171"
+
+  node2:
+    build: .
+    command: python -m src.server
+    environment:
+      - NODE_ID=1
+    ports:
+      - "7172:7171"
+
+  node3:
+    build: .
+    command: python -m src.server
+    environment:
+      - NODE_ID=2
+    ports:
+      - "7173:7171"

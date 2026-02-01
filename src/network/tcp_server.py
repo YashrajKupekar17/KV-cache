@@ -13,6 +13,7 @@ Key asyncio concepts needed:
 - StreamWriter.write() / drain(): Send data to client
 - Proper connection cleanup with writer.close() / wait_closed()
 """
+import os
 
 import asyncio
 import logging
@@ -31,6 +32,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+NUM_SHARDS = 3
+
+# Node ID -> (host, port)
+CLUSTER_NODES = {
+    0: ("node1", 7171),
+    1: ("node2", 7171),
+    2: ("node3", 7171),
+}
 
 class KVServer:
     """
@@ -55,6 +65,7 @@ class KVServer:
         port: Server port number (e.g., 7171)
         store: The KVStore instance shared by all connections
         parser: The ProtocolParser for parsing commands
+        node_id:
     """
 
     def __init__(
@@ -62,6 +73,7 @@ class KVServer:
             host: str = None,
             port: int = None,
             store: KVStore = None,
+            node_id: int = 0
     ):
         """
         Initialize the server.
@@ -75,12 +87,42 @@ class KVServer:
         self.port = port if port is not None else settings.PORT
         self.store = store if store is not None else KVStore()
         self.parser = ProtocolParser()
+        self.node_id = node_id if node_id is not None else int(os.getenv("NODE_ID", 0))
+
 
         # Server state
         self._server: Optional[asyncio.Server] = None
         self._running = False
         self._connection_count = 0
         self._total_requests = 0
+
+    def _get_shard(self, key: str) -> int:
+        """
+        Determine which shard a key belongs to.
+        """
+        return hash(key) % NUM_SHARDS
+
+    async def _forward_request(self, raw_command: str, target_node: int) -> str:
+        """
+        Forward a raw command to another node and return its response.
+        """
+        host, port = CLUSTER_NODES[target_node]
+
+        reader, writer = await asyncio.open_connection(host, port)
+
+        try:
+            # Send the command exactly as received
+            writer.write((raw_command + "\n").encode())
+            await writer.drain()
+
+            # Read response from target node
+            response = await reader.readline()
+            return response.decode()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    
 
     async def handle_client(
             self,
@@ -141,6 +183,22 @@ class KVServer:
                 # if the commadn is QUIT , 
                 if command.type == CommandType.QUIT:
                     break
+
+                # shardign logic
+                if command.key:
+                    shard_id = self._get_shard(command.key)
+
+                    # if this node does NOT own the shard, forward request
+                    if shard_id != self.node_id:
+                        # if target node is not reachable (local dev), return error .THis will be fixed once we use docker compose in later task to start all 3 nodes (servers)
+                        try:
+                            forwarded_response = await self._forward_request(command.raw, shard_id)
+                            writer.write(forwarded_response.encode())
+                            await writer.drain()
+                        except Exception as e:
+                            writer.write(b"ERROR forwarding failed\n")
+                            await writer.drain()
+                        continue
 
                 # execute the command using the other function execute_command
                 response = self._execute_command(command)
