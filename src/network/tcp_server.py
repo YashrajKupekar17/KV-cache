@@ -19,11 +19,13 @@ import asyncio
 import logging
 from asyncio import StreamReader, StreamWriter
 from typing import Optional
+import hashlib
 
 from ..cache.store import KVStore
 from ..config.settings import settings
 from ..protocol.commands import CommandType, Response
 from ..protocol.parser import ProtocolParser
+from ..protocol.commands import ResponseStatus
 
 # Configure logging
 logging.basicConfig(
@@ -34,6 +36,19 @@ logger = logging.getLogger(__name__)
 
 
 NUM_SHARDS = 3
+# shard -> primary node
+SHARD_TO_PRIMARY = {
+    0: 0,
+    1: 1,
+    2: 2,
+}
+
+# shard -> replica node
+SHARD_TO_REPLICA = {
+    0: 2,
+    1: 0,
+    2: 1,
+}
 
 # Node ID -> (host, port)
 CLUSTER_NODES = {
@@ -73,7 +88,7 @@ class KVServer:
             host: str = None,
             port: int = None,
             store: KVStore = None,
-            node_id: int = 0
+            node_id: int = None
     ):
         """
         Initialize the server.
@@ -87,8 +102,11 @@ class KVServer:
         self.port = port if port is not None else settings.PORT
         self.store = store if store is not None else KVStore()
         self.parser = ProtocolParser()
-        self.node_id = node_id if node_id is not None else int(os.getenv("NODE_ID", 0))
-
+        if node_id is not None:
+            self.node_id = int(node_id)  # Force to int
+        else:
+            self.node_id = int(os.getenv("NODE_ID", 0))
+        logger.info(f"KVServer initialized: node_id={self.node_id} (type: {type(self.node_id)})")
 
         # Server state
         self._server: Optional[asyncio.Server] = None
@@ -100,29 +118,72 @@ class KVServer:
         """
         Determine which shard a key belongs to.
         """
-        return hash(key) % NUM_SHARDS
+        digest = hashlib.md5(key.encode()).hexdigest()
+        return int(digest, 16) % NUM_SHARDS
 
     async def _forward_request(self, raw_command: str, target_node: int) -> str:
-        """
-        Forward a raw command to another node and return its response.
-        """
         host, port = CLUSTER_NODES[target_node]
 
-        reader, writer = await asyncio.open_connection(host, port)
-
         try:
-            # Send the command exactly as received
+            # Add timeout to prevent hanging forever
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port),
+                timeout=2.0
+            )
+
             writer.write((raw_command + "\n").encode())
             await writer.drain()
 
-            # Read response from target node
-            response = await reader.readline()
+            # Add timeout to readline too
+            response = await asyncio.wait_for(reader.readline(), timeout=2.0)
             return response.decode()
-        finally:
-            writer.close()
-            await writer.wait_closed()
 
-    
+        except asyncio.TimeoutError:
+            logger.error(f"Forwarding to node {target_node} timed out")
+            return "ERR timeout\n"
+        except OSError as e:
+            logger.error(f"Forwarding failed to node {target_node}: {e}")
+            return "ERR node unreachable\n"
+        except Exception as e:
+            logger.error(f"Unexpected error forwarding to node {target_node}: {e}")
+            return "ERR internal error\n"
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception as e:
+                logger.debug(f"Error closing forwarding connection: {e}")
+
+    async def _replicate_write(self, raw_command: str, shard_id: int):
+        """Replicate write to replica node."""
+        replica_node = SHARD_TO_REPLICA[shard_id]
+
+        if replica_node == self.node_id:
+            logger.debug(f"Skipping self-replication for shard {shard_id}")
+            return
+
+        # ensure we don't double-mark replica writes
+        if "__replica__" in raw_command:
+            replica_command = raw_command
+        else:
+            replica_command = f"{raw_command} __replica__"
+
+        logger.debug(f"Replicating to node {replica_node}: {raw_command}")
+        
+        try:
+            response = await self._forward_request(replica_command, replica_node)
+            
+            #check for successful responses (be more lenient)
+            if response.startswith("OK") or response.startswith("STORED") or response.startswith("DELETED"):
+                logger.debug(f"Successfully replicated to node {replica_node}")
+            else:
+                logger.error(
+                    f"Replication to node {replica_node} failed for shard {shard_id}. "
+                    f"Response: {response.strip()}"
+                )
+        except Exception as e:
+            # don't let replication failures block the client response
+            logger.error(f"Replication exception for node {replica_node}: {e}")
 
     async def handle_client(
             self,
@@ -172,44 +233,93 @@ class KVServer:
                     break
                 try:
                     text = data.decode().strip()
-                except:
-                    #if decoding fails, lets just ignore this line 
-    
+                except Exception as e:
+                    logger.warning(f"Failed to decode data from {addr}: {e}")
                     continue
 
+                # Check for replica marker AFTER successful decode
+                is_replica_write = "__replica__" in text
+
                 # parse the command and 
-                command = self.parser.parse_request(text)
+                # remove internal marker before parsing
+                clean_text = text.replace("__replica__", "").strip()
+                command = self.parser.parse_request(clean_text)
+
+                # replica writes bypass routing completely
+                if is_replica_write:
+                    # Verify this node is actually the replica for this shard
+                    if command.key:
+                        shard_id = self._get_shard(command.key)
+                        expected_replica = SHARD_TO_REPLICA[shard_id]
+                        
+                        if expected_replica != self.node_id:
+                            logger.warning(f"Received replica write for shard {shard_id} but this node is not the replica")
+                            response = Response.error("wrong replica node")
+                        else:
+                            response = self._execute_command(command)
+                    else:
+                        response = self._execute_command(command)
+                    
+                    result = self.parser.format_response(response)
+                    writer.write(result.encode())
+                    await writer.drain()
+                    continue
+
 
                 # if the commadn is QUIT , 
                 if command.type == CommandType.QUIT:
                     break
-
+                
+                # Commands without keys (safety)
+                if not command.key:
+                    response = self._execute_command(command)
+                    result = self.parser.format_response(response)
+                    writer.write(result.encode())
+                    await writer.drain()
+                    continue
                 # shardign logic
-                if command.key:
-                    shard_id = self._get_shard(command.key)
+                
+                shard_id = self._get_shard(command.key)
+                primary_node = SHARD_TO_PRIMARY[shard_id]
+                logger.info(f"DEBUG: self.node_id={self.node_id} (type: {type(self.node_id)})")
+                logger.info(f"DEBUG: primary_node={primary_node} (type: {type(primary_node)})")
+                logger.info(f"DEBUG: Comparison: {primary_node} != {self.node_id} = {primary_node != self.node_id}")
 
-                    # if this node does NOT own the shard, forward request
-                    if shard_id != self.node_id:
-                        # if target node is not reachable (local dev), return error .THis will be fixed once we use docker compose in later task to start all 3 nodes (servers)
+
+                logger.info(f"Key '{command.key}' -> shard {shard_id} -> primary node {primary_node}")
+
+                # if this node does NOT own the shard, forward request
+                if primary_node != self.node_id:
+                    logger.info(f"FORWARDING to node {primary_node}")
+                    forwarded_response = await self._forward_request(clean_text, primary_node)
+                    writer.write(forwarded_response.encode())
+                    await writer.drain()
+                    continue
+
+                else:
+                    logger.info(f"EXECUTING locally (I am primary for shard {shard_id})")
+
+                    # this is primary execution
+                    response = self._execute_command(command)
+
+                    #create replica
+                    if (
+                        command.type in (CommandType.PUT, CommandType.DELETE)
+                        and not is_replica_write
+                    ):
                         try:
-                            forwarded_response = await self._forward_request(command.raw, shard_id)
-                            writer.write(forwarded_response.encode())
-                            await writer.drain()
+                            await self._replicate_write(clean_text, shard_id)
                         except Exception as e:
-                            writer.write(b"ERROR forwarding failed\n")
-                            await writer.drain()
-                        continue
+                            # Log but don't fail - primary write succeeded
+                            logger.error(f"Replication failed (primary write succeeded): {e}")
 
-                # execute the command using the other function execute_command
-                response = self._execute_command(command)
-
-                # format and then send response
-                result = self.parser.format_response(response)
-                writer.write(result.encode()) #put data into buffer
-                await writer.drain() #wait until buffer is flushed (i.e actually sent)
+                    # format and then send response
+                    result = self.parser.format_response(response)
+                    writer.write(result.encode()) #put data into buffer
+                    await writer.drain() #wait until buffer is flushed (i.e actually sent)
 
 
-                self._total_requests += 1
+                    self._total_requests += 1
 
         except ConnectionResetError:
             logger.info(f"Client disconnected: {addr}")
